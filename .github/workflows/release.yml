@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码（完整历史与 tags）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 签名纯函数区与 ES2016 门禁自测（切片验证，不需要宿主环境）
+      - name: 运行插件自测
+        run: node scripts/selftest.mjs
+
+      # tag 触发时校验 tag 与 manifest 版本一致（如 v1.0.0 ↔ 1.0.0），防错发
+      - name: 校验 tag 与 manifest 版本一致
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VERSION=$(node -p "require('./manifest.json').version")
+          if [ "v$VERSION" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} 与 manifest 版本 ${VERSION} 不一致，停止发布"
+            exit 1
+          fi
+
+      # 零依赖打包：store-only ZIP，产物字节可复现（scripts/package.mjs），
+      # 包内 manifest 自动剥离 distribution
+      - name: 打包 .echomod
+        run: node scripts/package.mjs
+
+      - name: 计算 SHA-256 与发布地址
+        run: |
+          FILE=$(basename dist/ximalaya-fm-*.echomod)
+          echo "SHA256=$(sha256sum "dist/$FILE" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "ARTIFACT_URL=https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${FILE}" >> "$GITHUB_ENV"
+
+      - name: 生成更新日志（取自提交标题）
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            git log "$PREV_TAG".."${GITHUB_SHA}" --pretty=format:"- %s" > release_notes.md
+          else
+            git log --pretty=format:"- %s" > release_notes.md
+          fi
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ximalaya-fm-*.echomod
+          body_path: release_notes.md
+
+      # 在线插件源所需：发布态 manifest 携带 {artifact, sha256}，供商店展示
+      # 卡片与安装时核对包完整性；提交标题固定为 "Releases: v<版本>"
+      - name: 写回 manifest 的 distribution 并提交
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const manifest = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+            manifest.distribution = {
+              artifact: process.env.ARTIFACT_URL,
+              sha256: process.env.SHA256,
+            };
+            fs.writeFileSync('manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+          "
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          git commit -m "Releases: ${GITHUB_REF_NAME}"
+          git push origin HEAD:main
