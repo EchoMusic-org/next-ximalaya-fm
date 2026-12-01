@@ -22,9 +22,9 @@
 // 界面层：页面 QML 只读绑定 ctx.ui.state（xmMeta/xmBrowse/xmSaved/
 //         xmSearch）。为守住 ui.state 单值 1MiB 上限，browse 只发布当
 //         前激活页签（或选中省份）的电台列表，全量内存索引仅用于入口
-//         侧搜索；动作通过内部命令回到本文件执行。旧宿主的底栏红心劫
-//         持与宿主收藏同步在 QML 宿主无对应能力（宿主对插件曲目的红心
-//         本就不落库），不再迁移，收藏收敛为插件内「我的电台」。
+//         侧搜索；动作通过内部命令回到本文件执行。收藏以插件私有存储为
+//         权威源，并向宿主注册收藏提供者：播放栏红心与「我的电台」双向
+//         同步，页内增删后 invalidate 让宿主重读缓存状态。
 //
 // 注意：宿主插件入口约定为 ES2016（.mjs 由 QJSEngine 以 ES2016 解析），
 // 全文件禁止 async/await 与可选 catch 绑定，异步一律使用 Promise 链，
@@ -87,6 +87,11 @@ let searchDone = false
 const streamCache = new Map()
 // 注册租约：停用/卸载时宿主统一撤销，这里兜底显式释放
 const leases = []
+// 收藏存储首次读取 promise：provider 与页面动作共用，避免激活早期用空
+// 列表覆盖已存收藏（宿主恢复播放后会立即查询收藏状态）
+let savedReady = null
+// 收藏提供者句柄：宿主据此把播放栏红心路由到本插件；旧宿主注册失败为 null
+let favoriteProvider = null
 
 /* ================= xm-sign-begin（scripts/selftest.mjs 依此切片独立验证，勿改动标记） ================= */
 // 开放平台官方测试应用密钥（文档《签名生成算法》公开的示例密钥）
@@ -779,6 +784,92 @@ function refreshCatalog() {
 }
 
 // ---------------- 收藏 ----------------
+// 收藏提供者：宿主播放栏红心只查询/写入插件私有收藏存储。sourcePrefix
+// 必须覆盖宿主限定后的曲目来源（ximalaya-fm/station/<id>），回调统一
+// 返回 {favorite:Boolean}；失败抛错，由宿主提示并保留原持久化状态。
+function registerFavoriteProvider() {
+  try {
+    favoriteProvider = ctx.player.favorites.registerProvider('radio', {
+      sourcePrefix: SOURCE_PREFIX,
+      getState: (args) => favoriteState(args),
+      setState: (args) => setFavoriteState(args),
+    })
+    if (!favoriteProvider) console.warn('[XmFM] 收藏提供者注册被宿主拒绝')
+    else leases.push(favoriteProvider)
+  } catch (err) {
+    // 旧宿主没有 player.favorites：收藏仍在插件页可用，仅缺少播放栏联动
+    console.warn('[XmFM] 注册收藏提供者失败:', message(err))
+  }
+}
+
+// 宿主限定身份 -> 本地电台 id；非本插件曲目返回空串
+function stationIdOf(sourceId) {
+  const text = String(sourceId || '')
+  return text.indexOf(SOURCE_PREFIX) === 0 ? text.substring(SOURCE_PREFIX.length) : ''
+}
+
+function favoriteState(args) {
+  const track = args && args.track ? args.track : {}
+  const id = stationIdOf(track.sourceId)
+  if (!id) return Promise.reject(new Error('无法识别该电台'))
+  return ensureSavedLoaded().then(() => ({ favorite: savedIndex(id) >= 0 }))
+}
+
+function setFavoriteState(args) {
+  const track = args && args.track ? args.track : {}
+  const id = stationIdOf(track.sourceId)
+  if (!id) return Promise.reject(new Error('无法识别该电台'))
+  return ensureSavedLoaded()
+    .then(() => applyFavorite(id, !!(args && args.favorite), track))
+    .then(() => ({ favorite: savedIndex(id) >= 0 }))
+    .catch((err) => {
+      throw new Error('收藏保存失败: ' + message(err))
+    })
+}
+
+// 收藏行快照：优先内存索引，其次宿主传入的曲目投影（重启恢复播放的兜底）
+function favoriteRow(id, track) {
+  const station = resolveStationMeta(id)
+  return {
+    id: id,
+    addedAt: Date.now(),
+    title: station && station.title ? station.title : (track && track.title ? String(track.title) : ''),
+    cover: station && station.cover ? station.cover : (track && track.cover ? String(track.cover) : ''),
+  }
+}
+
+// 把本地收藏写成目标值并持久化；失败回滚内存（保留原条目）后抛出
+function applyFavorite(id, favorite, track) {
+  const index = savedIndex(id)
+  const wasSaved = index >= 0
+  if (favorite === wasSaved) return Promise.resolve()
+  const previous = wasSaved ? savedStations[index] : null
+  if (favorite) savedStations.push(favoriteRow(id, track))
+  else savedStations.splice(index, 1)
+  return persistSavedStations().catch((err) => {
+    if (favorite) savedStations = savedStations.filter((s) => s.id !== id)
+    else savedStations.splice(index, 0, previous)
+    publishState()
+    throw err
+  })
+}
+
+// 页面侧改动收藏后通知宿主重读该曲目状态（未注册提供者时静默跳过）
+function invalidateFavorite(postId) {
+  if (!favoriteProvider) return
+  try {
+    favoriteProvider.invalidate(SOURCE_PREFIX + String(postId || ''))
+  } catch (err) {
+    console.warn('[XmFM] 收藏状态同步失败:', message(err))
+  }
+}
+
+// 收藏存储就绪：首次读取只执行一次，provider 与页面动作都等它完成
+function ensureSavedLoaded() {
+  if (!savedReady) savedReady = loadSavedStations()
+  return savedReady
+}
+
 function loadSavedStations() {
   return awaitOperation(ctx.io.readValue('stations')).then((rows) => {
     // 收藏项保存 id + 快照元数据；渲染时优先回填内存索引中的最新数据
@@ -840,19 +931,19 @@ function saveStation(postId) {
     notify('danger', '未找到该电台')
     return Promise.resolve({ saved: false })
   }
-  if (savedIndex(id) >= 0) {
-    notify('info', '该电台已添加')
-    return Promise.resolve({ saved: true })
-  }
-  savedStations.push({ id: id, addedAt: Date.now(), title: station.title || '', cover: station.cover || '' })
-  return persistSavedStations().then(() => {
-    notify('success', '已添加「' + station.title + '」')
-    return { saved: true }
-  }).catch((err) => {
-    savedStations = savedStations.filter((s) => s.id !== id)
-    publishState()
-    notify('danger', '收藏保存失败: ' + message(err))
-    return { saved: false }
+  return ensureSavedLoaded().then(() => {
+    if (savedIndex(id) >= 0) {
+      notify('info', '该电台已添加')
+      return { saved: true }
+    }
+    return applyFavorite(id, true, station).then(() => {
+      invalidateFavorite(id)
+      notify('success', '已添加「' + station.title + '」')
+      return { saved: true }
+    }).catch((err) => {
+      notify('danger', '收藏保存失败: ' + message(err))
+      return { saved: false }
+    })
   })
 }
 
@@ -863,38 +954,38 @@ function toggleFavoriteStation(postId) {
     notify('danger', '未找到该电台')
     return Promise.resolve({ saved: false })
   }
-  const index = savedIndex(id)
-  const removing = index >= 0
-  const original = removing ? savedStations[index] : null
-  if (removing) savedStations.splice(index, 1)
-  else savedStations.push({ id: id, addedAt: Date.now(), title: station.title || '', cover: station.cover || '' })
-  return persistSavedStations().then(() => {
-    notify(removing ? 'info' : 'success', (removing ? '已取消收藏' : '已收藏') + '「' + station.title + '」')
-    return { saved: !removing }
-  }).catch((err) => {
-    // 失败回滚到操作前状态（移除场景恢复原条目，保留原始 addedAt）
-    if (removing) savedStations.splice(index, 0, original)
-    else savedStations = savedStations.filter((s) => s.id !== id)
-    publishState()
-    notify('danger', '收藏保存失败: ' + message(err))
-    return { saved: !removing }
+  return ensureSavedLoaded().then(() => {
+    const removing = savedIndex(id) >= 0
+    return applyFavorite(id, !removing, station).then(() => {
+      invalidateFavorite(id)
+      notify(removing ? 'info' : 'success', (removing ? '已取消收藏' : '已收藏') + '「' + station.title + '」')
+      return { saved: !removing }
+    }).catch((err) => {
+      notify('danger', '收藏保存失败: ' + message(err))
+      return { saved: removing }
+    })
   })
 }
 
 function removeSavedStation(postId) {
   const id = String(postId || '')
-  const before = savedStations.length
-  savedStations = savedStations.filter((s) => s.id !== id)
-  if (savedStations.length === before) return Promise.resolve({ ok: true })
-  // 移除正在播放的电台时先停止：真实音源由本插件解析提供
-  const stopIfPlaying = isPlayingStation(id) ? awaitOperation(ctx.player.stop()) : Promise.resolve()
-  return stopIfPlaying
-    .then(persistSavedStations)
-    .then(() => ({ ok: true }))
-    .catch((err) => {
-      notify('danger', '移除收藏失败: ' + message(err))
-      return { ok: true }
-    })
+  return ensureSavedLoaded().then(() => {
+    const before = savedStations.length
+    savedStations = savedStations.filter((s) => s.id !== id)
+    if (savedStations.length === before) return { ok: true }
+    // 移除正在播放的电台时先停止：真实音源由本插件解析提供
+    const stopIfPlaying = isPlayingStation(id) ? awaitOperation(ctx.player.stop()) : Promise.resolve()
+    return stopIfPlaying
+      .then(persistSavedStations)
+      .then(() => {
+        invalidateFavorite(id)
+        return { ok: true }
+      })
+      .catch((err) => {
+        notify('danger', '移除收藏失败: ' + message(err))
+        return { ok: true }
+      })
+  })
 }
 
 // ---------------- 播放 ----------------
@@ -1090,6 +1181,7 @@ function registerServices() {
   } catch (err) {
     console.warn('[XmFM] 注册音源解析失败:', message(err))
   }
+  registerFavoriteProvider()
   registerCommands()
 }
 
@@ -1120,7 +1212,7 @@ export function activate(context) {
 
 function bootstrap() {
   return deviceReady
-    .then(() => loadSavedStations())
+    .then(() => ensureSavedLoaded())
     .then(() => loadCatalogMeta(false))
     .then(() => preloadTabs(false))
     .catch((err) => {
@@ -1152,6 +1244,8 @@ function cleanup() {
   activeTabKey = 'type:1'
   activeProvinceCode = ''
   savedStations = []
+  savedReady = null
+  favoriteProvider = null
   searchKeyword = ''
   searchResults = []
   searchDone = false

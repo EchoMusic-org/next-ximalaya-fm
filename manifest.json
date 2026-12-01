@@ -4,8 +4,8 @@
   "kind": "qml-js",
   "id": "ximalaya-fm",
   "name": "喜马拉雅电台",
-  "version": "1.0.0",
-  "description": "接入喜马拉雅开放平台广播电台 API，支持国家台/分类/网络台/省市台浏览与本地搜索收藏，宿主直接播放 m3u8 直播流",
+  "version": "1.0.1",
+  "description": "喜马拉雅FM",
   "author": "xiaotian2333",
   "tags": [
     "radio",
@@ -26,6 +26,7 @@
     "features": [
       "lifecycle",
       "playback.audioSource",
+      "playback.favorites",
       "playback.queues",
       "ui.pages",
       "ui.shortcuts",
