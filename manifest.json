@@ -34,5 +34,9 @@
       "net.request",
       "storage"
     ]
+  },
+  "distribution": {
+    "artifact": "https://github.com/EchoMusic-org/next-ximalaya-fm/releases/download/v1.0.1/ximalaya-fm-1.0.1.echomod",
+    "sha256": "cb7c93c65f3c749178cbbe5d28a84484208a5f4d7451dd7849b52fcf5a335429"
   }
 }
