@@ -719,11 +719,13 @@ function ensureTabData(tab, options) {
   })
 }
 
-// 省份电台按需加载（radio_type=2 必须携带 province_code）
-function ensureProvinceData(prov) {
+// 省份电台按需加载（radio_type=2 必须携带 province_code）；force 供手动
+// 刷新时绕过内存/当日缓存强制联网
+function ensureProvinceData(prov, options) {
   const code = String(prov.code)
+  const force = !!(options && options.force)
   if (provLoading[code]) return Promise.resolve()
-  if (provStations.has(code)) return Promise.resolve()
+  if (!force && provStations.has(code)) return Promise.resolve()
   provLoading[code] = true
   publishState()
   return readIo(cacheKeyProv(code), null).then((cached) => {
@@ -732,7 +734,7 @@ function ensureProvinceData(prov) {
       rememberProvince(code, cached.stations)
       publishState()
     }
-    if (hasCache && cached.date === todayStr()) return null
+    if (!force && hasCache && cached.date === todayStr()) return null
     return fetchRadioPages('/live/radios', { radio_type: '2', province_code: code }).then((rows) => {
       const stations = normalizeRadios(rows)
       rememberProvince(code, stations)
@@ -770,6 +772,14 @@ function refreshCatalog() {
     stationIndex.clear()
     allStations.length = 0
     return preloadTabs(true)
+  }).then(() => {
+    // 停留在省市台页签时重拉当前省份：上面的清空会移除其列表，
+    // 不重建则刷新后该省份会一直显示为空
+    if (activeTabKey === 'province' && activeProvinceCode) {
+      const prov = findProvince(activeProvinceCode)
+      if (prov) return ensureProvinceData(prov, { force: true })
+    }
+    return null
   }).then(() => {
     refreshing = false
     publishState()
@@ -1142,6 +1152,14 @@ function registerCommands() {
 
 function selectTab(args) {
   const key = args && typeof args.key === 'string' ? args.key : ''
+  // 省市台是页面固定追加的容器页签（buildTabs 不含此项）：进入后由省份
+  // 标签行做二级选择，列表为空符合预期；省份列表缺失/加载失败时补拉
+  if (key === 'province') {
+    activeTabKey = 'province'
+    publishState()
+    if (provinces.length > 0 || provincesState === 'loading') return Promise.resolve({ ok: true })
+    return loadCatalogMeta(false).then(() => ({ ok: true }))
+  }
   const tab = findTab(key)
   if (!tab) return Promise.resolve({ ok: false })
   activeTabKey = key

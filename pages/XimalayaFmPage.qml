@@ -61,6 +61,8 @@ Item {
     readonly property string browseSubtitle: xmBrowse && xmBrowse.subtitle ? String(xmBrowse.subtitle) : qsTr("喜马拉雅电台")
     readonly property bool browseLoading: !!(xmBrowse && xmBrowse.loading)
     readonly property var browseStations: xmBrowse && xmBrowse.stations ? xmBrowse.stations : []
+    // 已进入省市台容器但还没选省份：此时空列表是预期状态，提示用户选省份
+    readonly property bool provincePending: browseKey === "province" && browseProvinceCode === ""
 
     // 搜索（入口侧全量索引过滤后发布）
     readonly property var searchResults: xmSearch && xmSearch.results ? xmSearch.results : []
@@ -596,11 +598,15 @@ Item {
                         }
                     }
                     Hint {
-                        visible: root.browseLoading && root.filteredStations.length === 0
+                        visible: root.browseLoading && root.filteredStations.length === 0 && !root.provincePending
                         text: qsTr("电台加载中…")
                     }
                     Hint {
-                        visible: !root.browseLoading && root.filteredStations.length === 0 && root.browseKey !== ""
+                        visible: root.provincePending && root.provinces.length > 0
+                        text: qsTr("请选择省份查看电台")
+                    }
+                    Hint {
+                        visible: !root.browseLoading && root.filteredStations.length === 0 && root.browseKey !== "" && !root.provincePending
                         text: qsTr("暂无电台")
                     }
                 }
